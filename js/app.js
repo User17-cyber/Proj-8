@@ -960,10 +960,49 @@
         return r;
       });
       if (opts.coach) {
-        const th = Coach.threats(g.chess);
-        g.warnHTML = th.length ? th.slice(0, 2).map(t => `<div class="warn">${esc(t.text)}</div>`).join('') : '';
+        g.warnHTML = warnHTML(Coach.threats(g.chess));
         paintCoach();
+        verifyDanger(id, ply);
       }
+    }
+    /**
+     * Check the quick warnings with the engine instead of trusting a one-move
+     * look: a piece that seems loose may be tactically protected, and material
+     * the bot leaves lying around may be bait.
+     */
+    async function verifyDanger(id, ply) {
+      const pos = new Chess(g.chess.fen());
+      const stale = () => !alive || g.id !== id || g.chess.history().length !== ply;
+      const them = pos.sideToMove() === 'w' ? 'b' : 'w';
+      const pre = await g.prePromise;
+      if (stale() || !pre || !pre.lines.length) return;
+      let th = Coach.threats(pos);
+      if (th.some(t => t.kind === 'hanging') && !pos.inCheck()) {
+        const flipped = new Chess(pos.fen());
+        flipped.setTurn(them);
+        const v = await engines.coach.analyze(flipped.fen(), [], { timeMs: 700, multiPV: 99, allLines: true });
+        if (stale()) return;
+        if (v && v.lines.length) th = Coach.threats(pos, v);
+      }
+      const extra = [];
+      const best = pre.lines[0];
+      const bait = pos.hangingPieces(them).filter(h => h.gain >= 180)[0];
+      if (bait && best.to !== bait.square) {
+        const cap = pos.moves({ verbose: true }).find(m => m.to === bait.square && m.from === bait.by);
+        if (cap) {
+          const r = await engines.coach.analyze(pos.fen(), [cap.san], { timeMs: 800 });
+          if (stale()) return;
+          if (r && r.lines.length && -Coach.normScore(r.lines[0]) < Coach.normScore(best) - 150) {
+            const text = Coach.trapWarning(pos, cap.san, r.lines[0]);
+            if (text) extra.push({ kind: 'trap', text });
+          }
+        }
+      }
+      g.warnHTML = warnHTML(extra.concat(th));
+      paintCoach();
+    }
+    function warnHTML(list) {
+      return list.slice(0, 2).map(t => `<div class="warn ${t.kind === 'poisoned' ? 'ok' : ''}">${esc(t.text)}</div>`).join('');
     }
     async function userMove(input) {
       if (g.over || g.chess.sideToMove() !== g.color) return;
@@ -992,13 +1031,22 @@
         post = await engines.coach.analyze(before.fen(), [mv.san], { depth: Math.max(1, pre.depth - 1), timeMs: 1200 });
         if (!alive || g.id !== id || !post) return;
       }
-      const rev = Coach.reviewMove(before, mv.san, pre, post);
+      let rev = Coach.reviewMove(before, mv.san, pre, post);
       if (!rev) return;
+      if (post && rev.lossPct > 10) {
+        // Before calling a move a mistake, look much deeper: sacrifices and
+        // long-term ideas often only prove themselves several moves later.
+        setCoach('<span class="thinking"><i></i><i></i><i></i></span> Looking deeper before judging that move…');
+        const deep = await engines.coach.analyze(before.fen(), [mv.san], { timeMs: 3000 });
+        if (!alive || g.id !== id) return;
+        if (deep && deep.lines.length && deep.depth >= post.depth) rev = Coach.reviewMove(before, mv.san, pre, deep) || rev;
+      }
       g.reviews[ply] = rev;
       renderMoves();
       let html = `<p><span class="grade ${rev.grade.tone}">${esc(rev.grade.label)}</span> <b>${esc(rev.played)}</b></p><p>${esc(rev.text)}</p>`;
       if (rev.bestWhy && rev.best !== rev.played) html += `<p><b>Better was ${esc(rev.best)}.</b> ${esc(rev.bestWhy.reasons[0] || '')}</p>`;
-      if (g.chess.history().length > ply + 1 || g.over) { setCoach(html); } else setCoach(html);
+      if (rev.context) html += `<p class="muted">${esc(rev.context)}</p>`;
+      setCoach(html);
     }
     async function botTurn() {
       board.setInteractive(false);
@@ -1067,9 +1115,12 @@
       g.reviews.forEach(r => { if (r) counts[r.grade.label] = (counts[r.grade.label] || 0) + 1; });
       const summary = Object.keys(counts).length ? `<p class="muted">Your moves: ${Object.entries(counts).map(([k, v]) => `${v} × ${esc(k.toLowerCase())}`).join(', ')}</p>` : '';
       const reason = st.reason === 'resign' ? 'You resigned.' : Coach.reasonText(st);
+      const moments = g.reviews.map((r, i) => (r ? { r, i } : null)).filter(x => x && ['brilliant', 'mistake', 'blunder', 'missed'].includes(x.r.grade.key))
+        .sort((a, b) => (b.r.grade.key === 'brilliant') - (a.r.grade.key === 'brilliant') || b.r.lossPct - a.r.lossPct).slice(0, 3).sort((a, b) => a.i - b.i);
+      const momentsHTML = moments.length ? `<p style="margin-bottom:4px"><b>Key moments</b></p><ul class="moments">${moments.map(x => `<li><i class="gr ${x.r.grade.tone}"></i><b>${Math.floor(x.i / 2) + 1}${x.i % 2 ? '…' : '.'} ${esc(x.r.played)}</b> — ${esc(x.r.grade.label)}${x.r.grade.key === 'brilliant' ? '' : x.r.best && x.r.best !== x.r.played ? ` (better was ${esc(x.r.best)})` : ''}</li>`).join('')}</ul>` : '';
       const m = document.createElement('div');
       m.className = 'modal-bg';
-      m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-labelledby="mt"><h2 id="mt">${outcome === 'win' ? 'You won!' : outcome === 'loss' ? `${esc(g.bot.name)} won` : 'It\'s a draw'}</h2><p>${esc(reason)}</p>${summary}
+      m.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-labelledby="mt"><h2 id="mt">${outcome === 'win' ? 'You won!' : outcome === 'loss' ? `${esc(g.bot.name)} won` : 'It\'s a draw'}</h2><p>${esc(reason)}</p>${summary}${momentsHTML}
         <div class="row" style="justify-content:center"><button class="btn primary" id="again">Play again</button><button class="btn coach" id="rev">Review with the coach</button><button class="btn" id="close">Close</button></div></div>`;
       document.body.appendChild(m);
       const close = () => m.remove();
@@ -1146,7 +1197,7 @@
       out.innerHTML = '';
       if (st.over) out.innerHTML = `<div class="feedback show info">${esc(Coach.reasonText(st))}</div>`;
       else if (rev) {
-        out.innerHTML = `<div style="margin-top:10px"><p><span class="grade ${rev.grade.tone}">${esc(rev.grade.label)}</span> <b>${esc(rev.played)}</b></p><p>${esc(rev.text)}</p>${rev.bestWhy && rev.best !== rev.played ? `<p><b>Better was ${esc(rev.best)}.</b> ${esc(rev.bestWhy.reasons[0] || '')}</p>` : ''}</div>`;
+        out.innerHTML = `<div style="margin-top:10px"><p><span class="grade ${rev.grade.tone}">${esc(rev.grade.label)}</span> <b>${esc(rev.played)}</b></p><p>${esc(rev.text)}</p>${rev.bestWhy && rev.best !== rev.played ? `<p><b>Better was ${esc(rev.best)}.</b> ${esc(rev.bestWhy.reasons[0] || '')}</p>` : ''}${rev.context ? `<p class="muted">${esc(rev.context)}</p>` : ''}</div>`;
       }
       if ($('#auto', root).checked && !st.over) ask();
       else evalBar(null);
@@ -1189,10 +1240,12 @@
       board.setArrows(legal.map((l, i) => ({ from: l.from, to: l.to, color: colors[i], width: i ? 12 : 16, opacity: i ? 0.65 : 0.85 })));
       const who = at.sideToMove() === 'w' ? 'White' : 'Black';
       const prev = out.querySelector('.thinking-row'); if (prev) prev.remove();
-      out.insertAdjacentHTML('beforeend', `<p style="margin-top:10px"><b>${esc(d.text)}</b></p><div class="lines">${legal.map((l, i) => {
+      const top = r.lines[0], sgn = at.sideToMove() === 'w' ? 1 : -1;
+      const note = Coach.balanceNote(at, sgn * (top.mate ? (top.mate > 0 ? 3000 : -3000) : top.score));
+      out.insertAdjacentHTML('beforeend', `<p style="margin-top:10px"><b>${esc(d.text)}</b></p>${note ? `<p class="muted">${esc(note)}</p>` : ''}<div class="lines">${legal.map((l, i) => {
         const ex = Coach.explainMove(at, l.san, l);
         const ev = l.mate ? (l.mate > 0 ? `mate in ${l.mate}` : `gets mated in ${-l.mate}`) : `${l.score >= 0 ? '+' : '−'}${(Math.abs(l.score) / 100).toFixed(1)} for ${who}`;
-        return `<div class="line-card"><h4><span class="sw" style="background:${hex[colors[i]]}"></span>${i === 0 ? 'Best' : i === 1 ? 'Also good' : 'Another idea'}: ${esc(l.san)} <span class="muted" style="font-weight:700;font-size:14px">(${ev})</span></h4><p>${esc(ex.reasons.slice(0, 2).join(' '))}</p></div>`;
+        return `<div class="line-card"><h4><span class="sw" style="background:${hex[colors[i]]}"></span>${i === 0 ? 'Best' : i === 1 ? 'Also good' : 'Another idea'}: ${esc(l.san)} <span class="muted" style="font-weight:700;font-size:14px">(${ev})</span></h4><p>${esc(ex.reasons.filter(x => !/^Likely continuation/.test(x)).slice(0, 3).join(' '))}</p></div>`;
       }).join('')}</div>`);
     }
     async function threat() {
@@ -1204,16 +1257,19 @@
       const flipped = new Chess(at.fen()); flipped.setTurn(at.sideToMove() === 'w' ? 'b' : 'w');
       const id = ++reqId;
       out.innerHTML = '<p><span class="thinking"><i></i><i></i><i></i></span> Thinking…</p>';
-      const r = await engines.coach.analyze(flipped.fen(), [], { timeMs: 1000 });
+      const r = await engines.coach.analyze(flipped.fen(), [], { timeMs: 1200, multiPV: 99, allLines: true });
       if (!alive || id !== reqId) return;
-      let html = list.length ? list.map(t => `<div class="warn">${esc(t.text)}</div>`).join('') : '';
+      const verified = r && r.lines.length ? Coach.threats(at, r) : list;
+      let html = verified.length ? verified.map(t => `<div class="warn ${t.kind === 'poisoned' ? 'ok' : ''}">${esc(t.text)}</div>`).join('') : '';
       if (r && r.lines.length && flipped.findMove(r.lines[0].san)) {
         const l = r.lines[0];
         const ex = Coach.explainMove(flipped, l.san, l);
         board.setArrows([{ from: l.from, to: l.to, color: 'red' }]);
-        html += `<p style="margin-top:10px">If it were ${them}'s turn, they would like to play <b>${esc(l.san)}</b>. ${esc(ex.reasons[0] || '')}</p>`;
+        // the explanation is written for the mover; keep only the parts that read correctly to the other player
+        const why = ex.reasons.find(x => !/\byour?\b|\byou\b/i.test(x) && !/^Likely continuation/.test(x));
+        html += `<p style="margin-top:10px">If it were ${them}'s turn, they would like to play <b>${esc(l.san)}</b>.${why ? ' ' + esc(why) : ''}</p>`;
       }
-      if (!list.length) html += '<p class="muted">Nothing of yours is hanging right now.</p>';
+      if (!verified.some(t => t.kind === 'hanging' || t.kind === 'mate')) html += '<p class="muted">Nothing of yours can be won right now.</p>';
       out.innerHTML = html;
     }
     $('#ask', root).onclick = () => { out.innerHTML = ''; ask(); };

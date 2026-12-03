@@ -2,8 +2,12 @@
  * Pawn to King — search engine.
  * Iterative-deepening alpha-beta (PVS) with a transposition table,
  * quiescence search, null-move pruning, late-move reductions, killer and
- * history move ordering, and a tapered piece-square evaluation with pawn
- * structure, rook files, king shelter and a "mop-up" term for basic mates.
+ * history move ordering, and a tapered evaluation with piece-square tables,
+ * pawn structure, piece mobility, pressure on the enemy king, king shelter
+ * and open lines toward the king, rook files and a "mop-up" term for basic
+ * mates. The activity and king-attack terms are what let the engine value
+ * long-term compensation (for example a sacrifice that opens the enemy king)
+ * rather than counting material alone.
  * It only ever searches moves produced by the rules engine, so anything it
  * suggests is a legal move.
  */
@@ -43,15 +47,84 @@
     }
   }
   const PASSED = [0, 5, 10, 20, 35, 60, 100, 0];
+  const N_OFF = [-33, -31, -18, -14, 14, 18, 31, 33];
+  const K_OFF = [-17, -16, -15, -1, 1, 15, 16, 17];
+  const B_OFF = [-17, -15, 15, 17], R_OFF = [-16, -1, 1, 16];
+  // mobility: [baseline squares, mg per square, eg per square] by piece type
+  const MOB = [null, null, [4, 4, 4], [6, 4, 4], [7, 2, 4], [13, 1, 2]];
+  // weight of an attack on one square of the enemy king zone, by piece type
+  const ZONE_W = [0, 0, 2, 2, 3, 5, 0];
+  // king-safety table indexed by accumulated attack units (classic shape)
+  const SAFETY = [0, 0, 1, 2, 3, 5, 7, 9, 12, 15, 18, 22, 26, 30, 35, 39, 44, 50, 56, 62, 68, 75, 82, 85, 89, 97, 105, 113, 122, 131, 140, 150, 169, 180, 191, 202, 213, 225, 237, 248, 260, 272, 283, 295, 307, 319, 330, 342, 354, 366, 377, 389, 401, 412, 424, 436, 448, 459, 471, 483, 494, 500];
+  const pawnAtt = [new Uint8Array(128), new Uint8Array(128)];
+  const LAZY_MARGIN = 280;
 
-  function evaluate(pos) {
+  /** Mobility and king pressure for both sides (adds into acc = [mg, eg] from White's view). */
+  function activity(pos, acc, queens) {
+    const b = pos.board;
+    // king zone of colour c: files kf-1..kf+1, ranks from one behind the king to two in front
+    const k0 = pos.kings[0], k1 = pos.kings[1];
+    const zf = [k0 & 7, k1 & 7], zlo = [(k0 >> 4) - 1, (k1 >> 4) - 2], zhi = [(k0 >> 4) + 2, (k1 >> 4) + 1];
+    const units = [0, 0], attackers = [0, 0];
+    let mg = 0, eg = 0;
+    for (let sq = 0; sq < 128; sq++) {
+      if (sq & 0x88) { sq += 7; continue; }
+      const p = b[sq];
+      if (!p) continue;
+      const t = p & 7;
+      if (t === PAWN || t === KING) continue;
+      const c = p >> 3, e = c ^ 1, enemyPawnAtt = pawnAtt[e];
+      const ef = zf[e], elo = zlo[e], ehi = zhi[e];
+      let mob = 0, hits = 0;
+      if (t === KNIGHT) {
+        for (let i = 0; i < 8; i++) {
+          const to = sq + N_OFF[i];
+          if (to & 0x88) continue;
+          const df = (to & 7) - ef, r = to >> 4;
+          if (df >= -1 && df <= 1 && r >= elo && r <= ehi) hits++;
+          const q = b[to];
+          if ((!q || (q >> 3) !== c) && !enemyPawnAtt[to]) mob++;
+        }
+      } else {
+        const dirs = t === BISHOP ? B_OFF : t === ROOK ? R_OFF : K_OFF;
+        for (let i = 0; i < dirs.length; i++) {
+          const o = dirs[i];
+          let to = sq + o;
+          while (!(to & 0x88)) {
+            const df = (to & 7) - ef, r = to >> 4;
+            if (df >= -1 && df <= 1 && r >= elo && r <= ehi) hits++;
+            const q = b[to];
+            if (q) { if ((q >> 3) !== c && !enemyPawnAtt[to]) mob++; break; }
+            if (!enemyPawnAtt[to]) mob++;
+            to += o;
+          }
+        }
+      }
+      const m = MOB[t], s = c === WHITE ? 1 : -1;
+      mg += s * (mob - m[0]) * m[1];
+      eg += s * (mob - m[0]) * m[2];
+      if (hits) { attackers[c]++; units[c] += hits * ZONE_W[t]; }
+    }
+    // an attack only becomes dangerous with at least two pieces and the queen in play
+    if (k1 >= 0 && attackers[0] >= 2 && queens[0]) mg += SAFETY[Math.min(units[0], SAFETY.length - 1)];
+    if (k0 >= 0 && attackers[1] >= 2 && queens[1]) mg -= SAFETY[Math.min(units[1], SAFETY.length - 1)];
+    acc[0] += mg; acc[1] += eg;
+  }
+
+  /**
+   * Static evaluation from the side to move's view. With `alpha`/`beta` (used
+   * by the quiescence search) the costly activity terms are skipped when the
+   * rest of the evaluation is already far outside the window.
+   */
+  function evaluate(pos, alpha, beta) {
     const b = pos.board;
     let mgW = 0, mgB = 0, egW = 0, egB = 0, phase = 0;
     const pawnFiles = [new Int8Array(8), new Int8Array(8)];
     const wMax = new Int8Array(8).fill(-1), bMin = new Int8Array(8).fill(8);
     const wMin = new Int8Array(8).fill(8), bMax = new Int8Array(8).fill(-1);
     const bishops = [0, 0], nonPawn = [0, 0], pawns = [0, 0];
-    const rooks = [];
+    const rooks = [], queens = [0, 0];
+    pawnAtt[0].fill(0); pawnAtt[1].fill(0);
     for (let sq = 0; sq < 128; sq++) {
       if (sq & 0x88) { sq += 7; continue; }
       const p = b[sq];
@@ -63,11 +136,15 @@
       if (t === PAWN) {
         const f = sq & 7, r = sq >> 4;
         pawnFiles[c][f]++; pawns[c]++;
+        const a1 = c === WHITE ? sq + 15 : sq - 17, a2 = a1 + 2;
+        if (!(a1 & 0x88)) pawnAtt[c][a1] = 1;
+        if (!(a2 & 0x88)) pawnAtt[c][a2] = 1;
         if (c === WHITE) { if (r > wMax[f]) wMax[f] = r; if (r < wMin[f]) wMin[f] = r; }
         else { if (r < bMin[f]) bMin[f] = r; if (r > bMax[f]) bMax[f] = r; }
       } else if (t !== KING) {
         nonPawn[c] += MAT_MG[t];
         if (t === BISHOP) bishops[c]++;
+        if (t === QUEEN) queens[c]++;
         if (t === ROOK) rooks.push(sq, c);
       }
     }
@@ -115,9 +192,26 @@
         else if (!(a2 & 0x88) && b[a2] === (PAWN | (c << 3))) shield += 6;
       }
       mg += s * shield;
+      // open lines toward the king matter while the enemy still has heavy pieces
+      if (nonPawn[c ^ 1] >= MAT_MG[ROOK] + MAT_MG[KNIGHT]) {
+        const kf = k & 7;
+        for (let f = Math.max(0, kf - 1); f <= Math.min(7, kf + 1); f++) {
+          if (!pawnFiles[c][f]) mg -= s * (pawnFiles[c ^ 1][f] ? 14 : 24);
+        }
+      }
     }
     if (phase > 24) phase = 24;
     let score = ((mg * phase) + (eg * (24 - phase))) / 24;
+    let lazy = false;
+    if (alpha !== undefined) {
+      const rough = (pos.turn === WHITE ? score : -score) + 10;
+      lazy = rough - LAZY_MARGIN >= beta || rough + LAZY_MARGIN <= alpha;
+    }
+    if (!lazy) {
+      const acc = [0, 0];
+      activity(pos, acc, queens);
+      score += ((acc[0] * phase) + (acc[1] * (24 - phase))) / 24;
+    }
 
     // mop-up: help the stronger side drive a bare king to the edge
     if (pos.kings[0] >= 0 && pos.kings[1] >= 0) {
@@ -202,7 +296,7 @@
       const inCheck = pos.inCheck();
       let best = -INF, stand = 0;
       if (!inCheck) {
-        stand = evaluate(pos);
+        stand = evaluate(pos, alpha, beta);
         if (stand >= beta) return stand;
         if (stand > alpha) alpha = stand;
         best = stand;

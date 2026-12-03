@@ -257,4 +257,7 @@ main { max-width: 1280px; margin: 0 auto; padding: 0 max(3vw, 14px) 64px; }
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 
+.warn.ok { background: #e6f2ea; color: #2f6b4f; }
+.moments { list-style: none; padding: 0; margin: 0 0 14px; text-align: left; display: grid; gap: 6px; }
+.moments li { display: flex; align-items: baseline; gap: 8px; }
 [hidden] { display: none !important; }
